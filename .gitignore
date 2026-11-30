@@ -11,6 +11,7 @@ __pycache__/
 
 scripts/menu.so
 scripts/menu_*.so
+scripts/flight_menu_*.so
 scripts/menu.lib
 scripts/menu.exp
 scripts/menu_*.lib

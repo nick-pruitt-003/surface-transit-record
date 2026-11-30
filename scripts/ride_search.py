@@ -96,6 +96,55 @@ def _expand_job(args):
     return _EXPAND[0](*args)
 
 
+def pack_states(states, n_words=4):
+    """197 countries as four uint64 words, bit y in word y >> 6. The layout flight_menu.c reads."""
+    col = np.zeros(n_words, np.uint64)
+    for y in states:
+        col[y >> 6] |= np.uint64(1) << np.uint64(y & 63)
+    return col
+
+
+def unpack_states(words, n_states):
+    return frozenset(y for y in range(n_states) if int(words[y >> 6]) >> (y & 63) & 1)
+
+
+def load_flight_menu():
+    """Compile flight_menu.c if the source is newer than the shared library, and return the CDLL.
+
+    None means the compiler or the source is missing: the caller keeps the Python menu."""
+    import ctypes, hashlib, subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, 'flight_menu.c')
+    try:
+        raw = open(src, 'rb').read()
+    except OSError as e:
+        print(f'  flight_menu.c unavailable ({e}); using the Python menu', flush=True)
+        return None
+    so = os.path.join(here, f'flight_menu_{hashlib.sha1(raw).hexdigest()[:10]}.so')
+    try:
+        if not os.path.exists(so):
+            cmd = (['clang', '-O3', '-shared', src, '-o', so, '-fuse-ld=lld', '-Wl,/EXPORT:flight_menu_top']
+                   if os.name == 'nt' else ['cc', '-O3', '-shared', '-fPIC', src, '-o', so])
+            subprocess.run(cmd, check=True)
+        lib = ctypes.CDLL(so)
+    except Exception as e:
+        print(f'  flight_menu.c unavailable ({e}); using the Python menu', flush=True)
+        return None
+    Dp = ctypes.POINTER(ctypes.c_double); Ip = ctypes.POINTER(ctypes.c_int)
+    Bp = ctypes.POINTER(ctypes.c_ubyte); U64p = ctypes.POINTER(ctypes.c_uint64)
+    LLp = ctypes.POINTER(ctypes.c_longlong)
+    lib.flight_menu_top.restype = ctypes.c_int
+    lib.flight_menu_top.argtypes = [
+        ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, U64p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        Ip, Ip, Dp, Ip, Ip, Ip, Ip, Ip, Dp, Dp, Ip, Bp, Ip, Ip, Ip, Dp, Ip, Ip, Dp, Dp, Dp, Dp,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+        ctypes.c_int, Ip, Ip, ctypes.c_int, Ip, Ip, ctypes.c_int,
+        Ip, Dp, Ip, U64p, Ip, Ip, Ip, LLp]
+    lib._ct = dict(Dp=Dp, Ip=Ip, Bp=Bp, U64p=U64p, LLp=LLp)
+    return lib
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--start'); ap.add_argument('--at')
@@ -157,8 +206,9 @@ def main():
                          "the top --width, which is all best_first uses: profiled Oct 12, a node offered ~59000 "
                          "candidates for 12 used and building/sorting them was ~85%% of the run. 'py' is the "
                          "original rides_from + sort_opts. 'check' runs both on every node and stops on the first "
-                         "difference. Applies only where the C path is exact: --order slack with --end/--by, no "
-                         "--dedupe, no --pairs re-rank; anything else uses 'py'.")
+                         "difference. The bus library needs --order slack, --end/--by and at most 64 states. The flight "
+                         "library (flight_menu.c) needs --order states and --end/--by, and does not cover --city-hop. "
+                         "Both need no --dedupe and no --pairs re-rank; anything else uses 'py'.")
     ap.add_argument('--mode', default='best', choices=('best', 'dfs'),
                     help="'best' expands the most promising node anywhere in the frontier; 'dfs' dives and "
                          "backtracks, which cannot recover from a bad first guess inside ten minutes")
@@ -749,12 +799,121 @@ def main():
                 CM['cs'] = _cs
             print(f'  menu.c: {len(bconn)} departures, {len(tid)} trips, {len(wyl)} walk-ins indexed', flush=True)
 
+    # flight_menu.c: the flight rules do not fit menu.c (197 states, claim versus airside, one offer per drive
+    # chain). Same flat index, states order. --menu check compares it with rides_from on every node.
+    if (CM is None and FLIGHTS and a.menu != 'py' and L is not None and a.order == 'states' and not a.dedupe
+            and not (PT is not None and a.rerank) and not a.city_hop and N_STATES <= 256):
+        lib = load_flight_menu()
+        if lib is not None:
+            tid = R.trip_ids
+            tkey = [None] * len(tid)
+            for kk_, ii_ in tid.items(): tkey[ii_] = kk_
+            n_trips = len(tid)
+            is_dr = np.zeros(max(n_trips, 1), np.uint8)
+            chain_of = np.full(max(n_trips, 1), -1, np.int32)
+            chains = {}
+            for key, ii_ in tid.items():
+                if key not in R.is_drive: continue
+                is_dr[ii_] = 1
+                pref = key[1].split('|')[0] if isinstance(key, tuple) and isinstance(key[1], str) else key
+                chain_of[ii_] = chains.setdefault(pref, len(chains))
+            def _col(xs, dt):
+                return np.ascontiguousarray(np.array(xs, dtype=dt) if len(xs) else np.zeros(1, dtype=dt))
+            bptr = np.zeros(R.N + 1, np.int32); bl = []
+            for s_ in range(R.N):
+                bl.extend(board_at.get(s_, ())); bptr[s_ + 1] = len(bl)
+            tptr = np.zeros(n_trips + 1, np.int32); tl = []
+            for ii_ in range(n_trips):
+                tl.extend(trip_conns.get(tkey[ii_], ())); tptr[ii_ + 1] = len(tl)
+            fptr = np.zeros(R.N + 1, np.int32); fto_l, fw_l = [], []
+            for s_ in range(R.N):
+                for j_, w_ in R.foot.get(s_, ()): fto_l.append(int(j_)); fw_l.append(float(w_))
+                fptr[s_ + 1] = len(fto_l)
+            wptr = np.zeros(R.N + 1, np.int32); wyl, wwl = [], []
+            for s_ in range(R.N):
+                for y_, w_ in walkin.get(s_, ()): wyl.append(int(y_)); wwl.append(float(w_))
+                wptr[s_ + 1] = len(wyl)
+            bconn = _col(bl, np.int32)
+            W_ = max(1, a.width)
+            ct = lib._ct
+            ptr_ = lambda v, kind: np.ascontiguousarray(v).ctypes.data_as(ct[kind])
+            CM = dict(flight=True, lib=lib, tid=tid, tkey=tkey, stamp=[0], total=[0], W=W_, ct=ct,
+                      seen=np.zeros(max(n_trips, 1), np.int32),
+                      chain_seen=np.zeros(max(len(chains), 1), np.int32),
+                      p=dict(bptr=bptr, bconn=bconn,
+                             bdep=np.ascontiguousarray(R.dep[bconn] if bl else np.zeros(1), dtype=np.float64),
+                             tptr=tptr, tconn=_col(tl, np.int32),
+                             conn_pos=np.ascontiguousarray(conn_pos, dtype=np.int32),
+                             ctrip=np.ascontiguousarray(R._fa['ctrip'], dtype=np.int32),
+                             cto=np.ascontiguousarray(R._fa['cto'], dtype=np.int32),
+                             arr=np.ascontiguousarray(R._fa['arr'], dtype=np.float64),
+                             dep=np.ascontiguousarray(R._fa['dep'], dtype=np.float64),
+                             state=np.ascontiguousarray(R.state, dtype=np.int32),
+                             is_drive=is_dr, chain_of=chain_of, fptr=fptr, fto=_col(fto_l, np.int32),
+                             fw=_col(fw_l, np.float64), wptr=wptr, wy=_col(wyl, np.int32), ww=_col(wwl, np.float64),
+                             L=np.ascontiguousarray(L, dtype=np.float64),
+                             L_end=np.ascontiguousarray(L_end, dtype=np.float64)),
+                      o=dict(to=np.zeros(W_, np.int32), at=np.zeros(W_, np.float64), trip=np.zeros(W_, np.int32),
+                             got=np.zeros(W_ * 4, np.uint64), walk=np.zeros(W_, np.int32),
+                             k=np.zeros(W_, np.int32), kk=np.zeros(W_, np.int32), total=np.zeros(1, np.int64)))
+            CM['pp'] = {k_: ptr_(v, 'Dp' if v.dtype == np.float64 else 'Bp' if v.dtype == np.uint8 else 'Ip')
+                        for k_, v in CM['p'].items()}
+            print(f'  flight_menu.c: {len(bl)} departures, {n_trips} trips, {len(chains)} drive chains', flush=True)
+
     if a.menu == 'check' and CM is None:
-        sys.exit('--menu check: the C menu is not active (unavailable, or this mode is not one it covers: it needs '
-                 '--end/--by, --order slack, no --dedupe, no --pairs re-rank), so there is nothing to check')
+        sys.exit('--menu check: the C menu is not active (unavailable, or this mode is not one it covers: '
+                 'buses need --order slack and at most 64 states; flights need --order states; both need '
+                 '--end/--by, no --dedupe, no --pairs re-rank, and flights no --city-hop)')
+
+    def _flight_menu(stop, t, aboard, collected, goal):
+        """rides_from + sort_opts(--order states) for one flight node. Top --width only."""
+        c_ = CM; o = c_['o']; pp = c_['pp']; ct = c_['ct']
+        col = pack_states(collected)
+        cap = np.ascontiguousarray(ceiling(collected), dtype=np.float64)
+        gl = [g for g in (goal or ()) if g[0] != 'hop']
+        gt = np.array([c_['tid'][g[0]] for g in gl], dtype=np.int32) if gl else np.zeros(1, np.int32)
+        gs_ = np.array([int(g[1]) for g in gl], dtype=np.int32) if gl else np.zeros(1, np.int32)
+        ab = c_['tid'].get(aboard, -2) if aboard is not None else -2
+        landside = aboard is not None and (float(t) - CLAIM_EXTRA) in _arr_at.get((aboard, stop), ())
+        ground = landside or aboard is None or aboard in R.is_drive
+        sp = getattr(R, 'same_plane', None)
+        sp_ok = (not landside) or (sp is not None and bool(sp[stop]))
+        nxt = -1
+        table = getattr(R, 'next_plane', None) or {}
+        if aboard is not None and table:
+            nk = table.get((aboard, stop))
+            if nk is not None: nxt = c_['tid'].get(nk, -1)
+        if c_['stamp'][0] > 2_000_000_000:
+            c_['seen'][:] = 0; c_['chain_seen'][:] = 0; c_['stamp'][0] = 0
+        n = c_['lib'].flight_menu_top(
+            int(stop), float(t), int(ab), int(nxt), 1 if ground else 0, 1 if sp_ok else 0,
+            col.ctypes.data_as(ct['U64p']), R.N, N_STATES, len(c_['tkey']),
+            pp['bptr'], pp['bconn'], pp['bdep'], pp['tptr'], pp['tconn'], pp['conn_pos'], pp['ctrip'],
+            pp['cto'], pp['arr'], pp['dep'], pp['state'], pp['is_drive'], pp['chain_of'],
+            pp['fptr'], pp['fto'], pp['fw'], pp['wptr'], pp['wy'], pp['ww'], pp['L'], pp['L_end'],
+            cap.ctypes.data_as(ct['Dp']), float(a.horizon * 3600), float(MIN_TRANSFER), float(CLAIM_EXTRA),
+            1 if a.split == 'on' else 0, len(gl), gt.ctypes.data_as(ct['Ip']), gs_.ctypes.data_as(ct['Ip']),
+            c_['W'], c_['seen'].ctypes.data_as(ct['Ip']), c_['chain_seen'].ctypes.data_as(ct['Ip']),
+            int(c_['stamp'][0]),
+            o['to'].ctypes.data_as(ct['Ip']), o['at'].ctypes.data_as(ct['Dp']),
+            o['trip'].ctypes.data_as(ct['Ip']), o['got'].ctypes.data_as(ct['U64p']),
+            o['walk'].ctypes.data_as(ct['Ip']), o['k'].ctypes.data_as(ct['Ip']),
+            o['kk'].ctypes.data_as(ct['Ip']), o['total'].ctypes.data_as(ct['LLp']))
+        if n < 0: raise MemoryError(f'flight_menu_top failed ({n})')
+        c_['stamp'][0] += 1 + int(c_['p']['fptr'][stop + 1] - c_['p']['fptr'][stop])
+        c_['total'][0] += int(o['total'][0])
+        out = []
+        gw = o['got']
+        for i in range(n):
+            w_ = int(o['walk'][i])
+            out.append(Opt(int(o['to'][i]), float(o['at'][i]), c_['tkey'][int(o['trip'][i])],
+                           unpack_states(gw[i * 4:(i + 1) * 4], N_STATES),
+                           None if w_ < 0 else w_, (int(o['k'][i]), int(o['kk'][i]))))
+        return out
 
     def menu_c(stop, t, aboard, collected, goal):
         """rides_from + sort_opts for best_first, in C: the top --width options, as Opt, in the same order."""
+        if CM.get('flight'): return _flight_menu(stop, t, aboard, collected, goal)
         c_ = CM; p = c_['p']; o = c_['o']
         cm = 0
         for y_ in collected: cm |= 1 << y_
