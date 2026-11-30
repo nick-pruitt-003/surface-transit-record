@@ -207,3 +207,20 @@ def load_graph(name):
     with open(f'c{name}.pkl', 'rb') as f:
         cedges = pickle.load(f)
     return graph, cedges
+
+
+# The attempt windows (Nick, Nov 24 2026). X was built on Thu Nov 12 2026; it is tested moved forward by whole weeks,
+# so weekdays and wall clocks hold, onto the next target: Thu Dec 3 2026 while that is still ahead, then Thu Jan 7
+# 2027. Past the last target, the first whole-week window after today. BUS48_REGRESS_WEEKS pins the shift (0 = Nov 12).
+# Shared by regress.py, rebuild_x.py and the replay gate's command, so the three cannot drift apart.
+from datetime import date as _date
+X_BASE_DAY, WINDOW_BASE = _date(2026, 11, 12), _date(2026, 11, 4)
+X_TARGETS = (_date(2026, 12, 3), _date(2027, 1, 7))
+
+
+def attempt_weeks(today=None):
+    w = int(os.environ.get('BUS48_REGRESS_WEEKS', -1))
+    if w >= 0: return w
+    today = today or _date.today()
+    tgt = next((d for d in X_TARGETS if d >= today), None)
+    return (tgt - X_BASE_DAY).days // 7 if tgt else max(0, -(-((today - WINDOW_BASE).days + 1) // 7))

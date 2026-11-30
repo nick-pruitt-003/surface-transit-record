@@ -26,8 +26,17 @@
   `--at 2026-11-09 --days 22` (start days Nov 9-15, window to Dec 1). Moorhead's 235.8 h fell to 248.3 h purely because
   the settle picked Thu Nov 5 and met the gap; check any "route broke" against the start day first. When verifying a
   known route, pin its start (`--fixed-start`): a free start drifts (the record "lost Maine" that way).
-- **Replay gate:** `python3 ride_search.py --start "Sheridan WY Taco Bell 1655 Coffeen Ave (Jefferson)" --at
-  2026-11-12T22:10 --end MN --by 2026-11-22T20:10 --tz America/Denver --track ../out/res_x.pkl` (baseline 24/48 rides, exit 0, 48/48 states, Oct 20; since Oct 16: no modelled hops by default, walk-in chaining, and the Oct 15-16 data; X is 46 rides at 232.13 h).
+- **Replay gate (re-recorded Nov 29 2026, on the attempt window):** first `python3 rebuild_x.py`, which writes
+  `out/res_x.pkl` on the current target (Thu Dec 3 until Dec 3, then Thu Jan 7; `common.attempt_weeks`, shared with
+  `regress.py`). Then `python3 ride_search.py --start "Sheridan WY Taco Bell 1655 Coffeen Ave (Jefferson)" --at
+  2026-12-03T22:10 --end MN --by 2026-12-13T20:10 --tz America/Denver --track ../out/res_x.pkl`. Baseline: **23/47 rides
+  within --width 12, 48/48 states, exit 0**; X is 232.13 h, finish Sun Dec 13 15:28 CT. From Dec 4 use `--at
+  2027-01-07T22:10 --by 2027-01-17T20:10` (after `rebuild_x.py`). The old Nov 12 command fails on the Nov 24 feeds
+  (17/39, 40/48, exit 1), a data cause, not a search bug: the MATA feed swapped in on Nov 24 starts Nov 24 (an
+  expired feed replays its last week, a feed not yet started has nothing), so Nov 12 has no MATA in Memphis. The
+  re-evaluated X loses the MATA walk to Mississippi and the Airways bus through Arkansas, rides Memphis -> Effingham ->
+  St Louis instead (39 rides), and the 7 off-menu legs are its last seven (Chicago to Fargo), each rejected by
+  alight_ok because AR can no longer be collected in time. History: 24/48, exit 0 on Oct 20.
 - **ride_search's menu runs in C** (`scripts/menu.c`, `--menu c`, the default; ~18x with the bounded goal scan). The
   `--track` replay calls the Python `rides_from` directly and does **not** exercise it: after any change to
   `menu.c` or `rides_from`/`sort_opts`, run a search with `--menu check`, which compares both every node and exits 4

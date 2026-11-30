@@ -23,12 +23,8 @@ results = []
 # 2026 while that date is still ahead, then Thu Jan 7 2027 (by then the feeds that end Dec 31 - Jan 2 are refreshed).
 # Past the last target it falls back to the first whole-week window after today. BUS48_REGRESS_WEEKS pins the shift
 # (0 = the original dates). A shift changes the router cache key, so a new window rebuilds the router once (~9 min).
-BASE, X_BASE = date(2026, 11, 4), date(2026, 11, 12)
-X_TARGETS = (date(2026, 12, 3), date(2027, 1, 7))   # Thursdays: X's start day on the attempt windows
-WEEKS = int(os.environ.get('BUS48_REGRESS_WEEKS', -1))
-if WEEKS < 0:
-    tgt = next((d for d in X_TARGETS if d >= date.today()), None)
-    WEEKS = (tgt - X_BASE).days // 7 if tgt else max(0, -(-((date.today() - BASE).days + 1) // 7))
+from common import attempt_weeks, WINDOW_BASE as BASE, X_BASE_DAY as X_BASE
+WEEKS = attempt_weeks()
 SHIFT = timedelta(weeks=WEEKS)
 
 
@@ -37,9 +33,10 @@ def at(*a, tzinfo=None):
     return datetime(*a, tzinfo=tzinfo) + SHIFT
 
 
-def shifted(t, tz=ZoneInfo('America/Denver')):
-    """A stored timestamp (res_x.pkl's start) moved by the same whole weeks, wall clock kept."""
-    return (datetime.fromtimestamp(t, tz) + SHIFT).timestamp()
+def shifted(t, tz=ZoneInfo('America/Denver'), weeks=0):
+    """A stored timestamp (res_x.pkl's start) moved onto this window by whole weeks, wall clock kept. rebuild_x.py
+    writes the pickle already on its target window and records that as 'weeks'; an older pickle has none (Nov 12)."""
+    return (datetime.fromtimestamp(t, tz) + SHIFT - timedelta(weeks=weeks)).timestamp()
 
 
 def check(name):
@@ -93,12 +90,12 @@ def _():
     assert arr and datetime.fromtimestamp(arr[0], CT).strftime('%H:%M') == '06:42', arr
 
 
-@check('control route X (res_x.pkl) is valid: all 48 states, <= 232.2 h (no modelled hops) from the first bus, Sheridan Thu Nov 12 22:10')
+@check('control route X (res_x.pkl) is valid: all 48 states, <= 232.2 h (no modelled hops) from the first bus, Sheridan Thu 22:10 on the attempt window')
 def _():
     # X replaced the 237 route as the control on Oct 11 2026: Amtrak moved the City of New Orleans two hours later from
     # Oct 7, and the 237 route finishes at 252 h at best in November. Built by rebuild_x.py.
     d = pickle.load(open(OUT + 'res_x.pkl', 'rb')); st = R.stop_name.index(d['start'])
-    S = search_for(R, st, shifted(d['t0']))
+    S = search_for(R, st, shifted(d['t0'], weeks=d.get('weeks', 0)))
     f, legs = S.evaluate(d['order'])
     assert S.all_states(legs), [R.state_names[s] for s in S.missing(legs)]
     first = next(l[3] for l in legs if l[0] == 'ride')
@@ -119,7 +116,7 @@ def _():
 def _():
     # The clock is the pickle's 22:10, ten minutes before the 22:20 Jefferson. A stale clock once read as a backward bug
     # here (the 237 route's Barons bus moved to 00:45 under a 00:54 clock): the check asserts the two passes agree.
-    d = pickle.load(open(OUT + 'res_x.pkl', 'rb')); order = d['order']; t0 = shifted(d['t0'])
+    d = pickle.load(open(OUT + 'res_x.pkl', 'rb')); order = d['order']; t0 = shifted(d['t0'], weeks=d.get('weeks', 0))
     start = R.stop_name.index(d['start'])
     fw, bad = B.forward(R, start, t0, order); assert bad is None, bad
     rev = [[] for _ in range(R.N)]
