@@ -168,12 +168,24 @@ class PairTables:
                           f'{os.path.basename(path)}', flush=True)
 
     def worst(self, stop, t, owed):
-        """(margin seconds, y, z) of the tightest owed pair at this node; margin < 0 means dead"""
-        o = np.asarray(owed, dtype=np.int64)
-        if len(o) < 2: return np.inf, -1, -1
-        sub = np.asarray(self.P[stop])[np.ix_(o, o)] - np.float32(t - self.D)
-        i = int(np.argmin(sub)); a, b = divmod(i, len(o))
-        return float(sub.flat[i]), int(o[a]), int(o[b])
+        """(margin seconds, y, z) of the tightest owed pair at this node; margin < 0 means dead.
+
+        The tightest pair does not depend on t, only on (stop, owed): the table minus a constant. So its minimum is
+        cached by (stop, owed) and the clock subtracted after (Nov 29 2026: this call was 16% of a profiled flight
+        repair, millions of calls over a few thousand owed sets). Same value as subtracting first, since rounding
+        is monotone; on an exact tie the pair reported may differ, which only the stuck report reads."""
+        key = (stop, owed if isinstance(owed, tuple) else tuple(owed))
+        memo = self.__dict__.setdefault('_worst_memo', {})
+        hit = memo.get(key)
+        if hit is None:
+            o = np.asarray(key[1], dtype=np.int64)
+            if len(o) < 2: return np.inf, -1, -1
+            sub = np.asarray(self.P[stop])[np.ix_(o, o)]
+            i = int(np.argmin(sub)); a, b = divmod(i, len(o))
+            if len(memo) > 2_000_000: memo.clear()
+            hit = memo[key] = (sub.flat[i], int(o[a]), int(o[b]))
+        m0, y, z = hit
+        return float(m0 - np.float32(t - self.D)), y, z
 
     def worst_and_mean(self, stop, t, owed, k):
         """(tightest margin, mean of the k tightest unordered-pair margins), seconds. The first is the exact

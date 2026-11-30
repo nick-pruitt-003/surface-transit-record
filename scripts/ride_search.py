@@ -104,8 +104,24 @@ def pack_states(states, n_words=4):
     return col
 
 
+_UNPACKED = {}
+
+
 def unpack_states(words, n_states):
-    return frozenset(y for y in range(n_states) if int(words[y >> 6]) >> (y & 63) & 1)
+    """The set of bits in the four words. Cached by the words (Nov 29 2026): a search returns the same few thousand
+    state sets millions of times, and the 197-step scan per candidate was 19% of a profiled flight repair."""
+    key = tuple(int(w) for w in words)
+    s = _UNPACKED.get(key)
+    if s is None:
+        out = []
+        for i, w in enumerate(key):
+            while w:
+                low = w & -w
+                y = i * 64 + low.bit_length() - 1
+                if y < n_states: out.append(y)
+                w ^= low
+        s = _UNPACKED[key] = frozenset(out)
+    return s
 
 
 def load_flight_menu():
@@ -1172,7 +1188,9 @@ def main():
             opts[:k] = [d[2] for d in dec]
         return opts
 
-    goal_scans = [0]
+    goal_scans = [0]; goal_keys = (set(), set())   # distinct (stop, t) and (stop, t, t_end): could a cache hit?
+    from collections import OrderedDict
+    goal_cache = OrderedDict(); goal_hits = [0]; GOAL_CACHE_N = int(os.environ.get('HF_GOAL_CACHE') or 1500)
     dead_end = defaultdict(lambda: [0, 0, 0])   # stop -> [dead ends, of them at >= 25 states, deepest state count]
     goal_cap_end = os.environ.get('BUS48_GOAL_FULLSCAN') != '1'   # 1 = the old unbounded goal scan
     menu_checked = [0]
@@ -1224,8 +1242,19 @@ def main():
             if owed_st:
                 cmax = max(float(capg[sa].max()) for sa in owed_st)
                 if np.isfinite(cmax): t_end = cmax
-        _h, _t, _l, pred = R._scan_fast(np.array([int(stop)]), np.array([float(t)]),
-                                        np.array([-1], dtype=np.int32), a.end, want_pred=True, t_end=t_end)
+        goal_keys[0].add((int(stop), float(t))); goal_keys[1].add((int(stop), float(t), t_end))
+        # The scan depends only on (stop, t, t_end), and a search repeats those: measured Nov 29 on a flight repair,
+        # 62382 scans over 28329 distinct starts. Cached (LRU, HF_GOAL_CACHE entries, ~0.2 MB each); exact, since the
+        # key is every input and the arrays are only read.
+        gk = (int(stop), float(t), t_end)
+        pred = goal_cache.get(gk)
+        if pred is None:
+            _h, _t, _l, pred = R._scan_fast(np.array([int(stop)]), np.array([float(t)]),
+                                            np.array([-1], dtype=np.int32), a.end, want_pred=True, t_end=t_end)
+            goal_cache[gk] = pred
+            if len(goal_cache) > GOAL_CACHE_N: goal_cache.popitem(last=False)
+        else:
+            goal_cache.move_to_end(gk); goal_hits[0] += 1
         best_ = pred['best']; conn_ = pred['conn']; walk_ = pred['walk']; bstop_ = pred['bstop']
         ct = R._fa['ctrip']
         out = set()
@@ -2375,6 +2404,13 @@ def main():
             else: heapq.heappush(q, it)
         def qpop():
             return q.pop() if layered else heapq.heappop(q)
+        _owed_memo = {}
+        def owed_of(col_):
+            """The owed states as a tuple, cached by the collected set (Nov 29: rebuilt per candidate before)."""
+            o_ = _owed_memo.get(col_)
+            if o_ is None:
+                o_ = _owed_memo[col_] = tuple(y for y in range(N_STATES) if y not in col_)
+            return o_
         def room2(stop_, t_, col_):
             """(exact margin, key). The margin is the tightest owed pair and is the only thing that prunes.
             The key is the mean of the --pair-k tightest pairs (k=1: the margin itself). Measured Oct 19 on the
@@ -2383,7 +2419,7 @@ def main():
             states 21 h cheaper and still owe the whole Gulf and Southwest; any one pair of that is in reach, ten
             of them are not."""
             if a.key == 'pair' and PT is not None:
-                ow_ = [y for y in range(N_STATES) if y not in col_]
+                ow_ = owed_of(col_)
                 if len(ow_) >= 2:
                     if a.pair_k <= 1:
                         m_ = PT.worst(int(stop_), float(t_), ow_)[0]; k_ = m_
@@ -2957,7 +2993,8 @@ def main():
               f'{front_drops[3]} (a queued twin did); swept {front_drops[1]} beaten by an expanded node and '
               f'{front_drops[2]} by a queued one')
     if a.goal:
-        print(f'goal scans: {goal_scans[0]}, one forward scan per node expanded')
+        print(f'goal scans: {goal_scans[0]}, one forward scan per node expanded; distinct (stop, t) {len(goal_keys[0])}, '
+              f'(stop, t, t_end) {len(goal_keys[1])}; cache hits {goal_hits[0]}')
     if a.xprobe and pri_fn[0] is not None and last_q[0] is not None:
         import pickle as _pk2
         import time_search as ts2
