@@ -1190,7 +1190,7 @@ def main():
 
     goal_scans = [0]; goal_keys = (set(), set())   # distinct (stop, t) and (stop, t, t_end): could a cache hit?
     from collections import OrderedDict
-    goal_cache = OrderedDict(); goal_hits = [0]; GOAL_CACHE_N = int(os.environ.get('HF_GOAL_CACHE') or 1500)
+    goal_cache = OrderedDict(); goal_hits = [0]; GOAL_CACHE_N = int(os.environ.get('HF_GOAL_CACHE') or 300)
     dead_end = defaultdict(lambda: [0, 0, 0])   # stop -> [dead ends, of them at >= 25 states, deepest state count]
     goal_cap_end = os.environ.get('BUS48_GOAL_FULLSCAN') != '1'   # 1 = the old unbounded goal scan
     menu_checked = [0]
@@ -1244,7 +1244,7 @@ def main():
                 if np.isfinite(cmax): t_end = cmax
         goal_keys[0].add((int(stop), float(t))); goal_keys[1].add((int(stop), float(t), t_end))
         # The scan depends only on (stop, t, t_end), and a search repeats those: measured Nov 29 on a flight repair,
-        # 62382 scans over 28329 distinct starts. Cached (LRU, HF_GOAL_CACHE entries, ~0.2 MB each); exact, since the
+        # 62382 scans over 28329 distinct starts. Cached (LRU, HF_GOAL_CACHE entries, ~0.2 MB each; 300 by default: 1500 x 8 workers grew each to ~14 GB and stalled a search, Nov 29); exact, since the
         # key is every input and the arrays are only read.
         gk = (int(stop), float(t), t_end)
         pred = goal_cache.get(gk)
